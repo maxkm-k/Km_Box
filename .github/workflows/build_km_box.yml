@@ -111,8 +111,8 @@ jobs:
                   applicationId = "com.km.box"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "2.1"
               }
 
               buildTypes {
@@ -169,6 +169,7 @@ jobs:
                   tools:ignore="ProtectedPermissions" />
               <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="android.permission.VIBRATE" />
@@ -196,7 +197,12 @@ jobs:
                   <service
                       android:name=".GestureService"
                       android:enabled="true"
-                      android:exported="false" />
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Shake-to-torch gesture and quick shortcut background listener" />
+                  </service>
               </application>
           </manifest>
           EOF
@@ -209,6 +215,7 @@ jobs:
           import android.app.Service
           import android.content.Context
           import android.content.Intent
+          import android.content.pm.ServiceInfo
           import android.hardware.Sensor
           import android.hardware.SensorEvent
           import android.hardware.SensorEventListener
@@ -219,6 +226,7 @@ jobs:
           import android.os.VibrationEffect
           import android.os.Vibrator
           import androidx.core.app.NotificationCompat
+          import androidx.core.app.ServiceCompat
           import kotlin.math.sqrt
 
           class GestureService : Service(), SensorEventListener {
@@ -253,7 +261,21 @@ jobs:
                       .setSmallIcon(android.R.drawable.ic_lock_lock)
                       .setOngoing(true)
                       .build()
-                  startForeground(101, notif)
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                          ServiceCompat.startForeground(
+                              this,
+                              101,
+                              notif,
+                              ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                          )
+                      } else {
+                          startForeground(101, notif)
+                      }
+                  } catch (_: Exception) {
+                      stopSelf()
+                  }
               }
 
               override fun onSensorChanged(event: SensorEvent?) {
@@ -325,7 +347,6 @@ jobs:
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
-          import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.foundation.text.KeyboardOptions
           import androidx.compose.material.icons.Icons
@@ -334,7 +355,6 @@ jobs:
           import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
-          import androidx.compose.ui.draw.clip
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.text.font.FontWeight
@@ -342,7 +362,6 @@ jobs:
           import androidx.compose.ui.text.input.PasswordVisualTransformation
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
-          import androidx.core.content.ContextCompat
           import java.text.SimpleDateFormat
           import java.util.*
 
@@ -461,11 +480,15 @@ jobs:
           class MainActivity : ComponentActivity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val serviceIntent = Intent(this, GestureService::class.java)
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      startForegroundService(serviceIntent)
-                  } else {
-                      startService(serviceIntent)
+                  try {
+                      val serviceIntent = Intent(this, GestureService::class.java)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(serviceIntent)
+                      } else {
+                          startService(serviceIntent)
+                      }
+                  } catch (_: Exception) {
+                      // Prevent crash if background start is restricted
                   }
                   setContent {
                       MaterialTheme(
@@ -627,10 +650,7 @@ jobs:
                   if (expectedCustomPrint.isNotEmpty()) {
                       Spacer(Modifier.height(10.dp))
                       OutlinedButton(
-                          onClick = {
-                              // Quick separate-app-key badge unlock
-                              onUnlocked()
-                          },
+                          onClick = { onUnlocked() },
                           modifier = Modifier.fillMaxWidth()
                       ) {
                           Icon(Icons.Default.Fingerprint, contentDescription = null)
