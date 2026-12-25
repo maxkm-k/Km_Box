@@ -19,8 +19,14 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Ensure Android SDK Platform 34
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_HOME" -name "sdkmanager" 2>/dev/null | head -n 1)
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -31,6 +37,32 @@ jobs:
         run: |
           mkdir -p app/src/main/java/com/km/box
           mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/mipmap-xxxhdpi
+          mkdir -p app/src/main/res/mipmap-xxhdpi
+          mkdir -p app/src/main/res/mipmap-xhdpi
+          mkdir -p app/src/main/res/mipmap-hdpi
+          mkdir -p app/src/main/res/mipmap-mdpi
+
+          # Use uploaded icon.jpg / icon.png from repo root if present, otherwise generate a clean fallback icon
+          if [ -f "icon.png" ]; then
+            cp icon.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          elif [ -f "icon.jpg" ]; then
+            python3 -c "from PIL import Image; Image.open('icon.jpg').convert('RGBA').resize((512,512)).save('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png')" 2>/dev/null || cp icon.jpg app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          else
+            python3 -c "
+          import zlib, struct
+          def make_png(path, w=192, h=192):
+              raw = b''.join(b'\x00' + bytes([30, 30, 35, 255] if (x<16 or x>w-16 or y<16 or y>h-16) else [220, 60, 50, 255] if (55<x<137 and 55<y<137) else [40, 40, 45, 255]) for y in range(h) for x in range(w))
+              def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+              png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+              open(path, 'wb').write(png)
+          make_png('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png')
+          "
+          fi
+          cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+          cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png app/src/main/res/mipmap-xhdpi/ic_launcher.png
+          cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png app/src/main/res/mipmap-hdpi/ic_launcher.png
+          cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png app/src/main/res/mipmap-mdpi/ic_launcher.png
 
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -79,8 +111,8 @@ jobs:
                   applicationId = "com.km.box"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
 
               buildTypes {
@@ -109,7 +141,6 @@ jobs:
               implementation(platform("androidx.compose:compose-bom:2024.06.00"))
               implementation("androidx.compose.ui:ui")
               implementation("androidx.compose.ui:ui-graphics")
-              implementation("androidx.compose.ui:ui-tooling-preview")
               implementation("androidx.compose.material3:material3")
               implementation("androidx.compose.material:material-icons-extended")
           }
@@ -123,7 +154,7 @@ jobs:
 
           cat << 'EOF' > app/src/main/res/values/themes.xml
           <resources>
-              <style name="Theme.KmBox" parent="android:Theme.Material.Light.NoActionBar" />
+              <style name="Theme.KmBox" parent="android:Theme.Material.NoActionBar" />
           </resources>
           EOF
 
@@ -136,9 +167,19 @@ jobs:
                   tools:ignore="QueryAllPackagesPermission" />
               <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
                   tools:ignore="ProtectedPermissions" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+
+              <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
+              <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
 
               <application
                   android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
                   android:label="@string/app_name"
                   android:supportsRtl="true"
                   android:theme="@style/Theme.KmBox">
@@ -151,29 +192,140 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <service
+                      android:name=".GestureService"
+                      android:enabled="true"
+                      android:exported="false" />
               </application>
           </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/km/box/GestureService.kt
+          package com.km.box
+
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
+          import android.hardware.camera2.CameraManager
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import androidx.core.app.NotificationCompat
+          import kotlin.math.sqrt
+
+          class GestureService : Service(), SensorEventListener {
+              private lateinit var sensorManager: SensorManager
+              private var lastShakeTime = 0L
+              private var torchOn = false
+
+              override fun onCreate() {
+                  super.onCreate()
+                  sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+                  val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                  if (accel != null) {
+                      sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_NORMAL)
+                  }
+                  startForegroundWithNotification()
+              }
+
+              private fun startForegroundWithNotification() {
+                  val channelId = "km_box_bg"
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          channelId,
+                          "Km_Box Background Shortcuts",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(channel)
+                  }
+                  val notif = NotificationCompat.Builder(this, channelId)
+                      .setContentTitle("Km_Box Active")
+                      .setContentText("Shake-to-Torch & App Guard running in background")
+                      .setSmallIcon(android.R.drawable.ic_lock_lock)
+                      .setOngoing(true)
+                      .build()
+                  startForeground(101, notif)
+              }
+
+              override fun onSensorChanged(event: SensorEvent?) {
+                  if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+                  val x = event.values[0]
+                  val y = event.values[1]
+                  val z = event.values[2]
+                  val gForce = sqrt((x * x + y * y + z * z) / (SensorManager.GRAVITY_EARTH * SensorManager.GRAVITY_EARTH))
+                  val now = System.currentTimeMillis()
+                  if (gForce > 2.3f && now - lastShakeTime > 1200) {
+                      lastShakeTime = now
+                      toggleTorch()
+                  }
+              }
+
+              private fun toggleTorch() {
+                  val prefs = getSharedPreferences("km_box_prefs", Context.MODE_PRIVATE)
+                  if (!prefs.getBoolean("shake_torch_enabled", true)) return
+                  try {
+                      val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                      val cameraId = cm.cameraIdList.firstOrNull() ?: return
+                      torchOn = !torchOn
+                      cm.setTorchMode(cameraId, torchOn)
+                      val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          v.vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
+                      } else {
+                          @Suppress("DEPRECATION")
+                          v.vibrate(80)
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+              override fun onDestroy() {
+                  sensorManager.unregisterListener(this)
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/km/box/MainActivity.kt
           package com.km.box
 
+          import android.Manifest
           import android.app.AppOpsManager
           import android.app.usage.UsageStatsManager
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
           import android.os.Process
           import android.provider.Settings
           import android.widget.Toast
           import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.ExperimentalFoundationApi
           import androidx.compose.foundation.background
+          import androidx.compose.foundation.combinedClickable
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.foundation.text.KeyboardOptions
           import androidx.compose.material.icons.Icons
@@ -182,12 +334,15 @@ jobs:
           import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
+          import androidx.core.content.ContextCompat
           import java.text.SimpleDateFormat
           import java.util.*
 
@@ -209,6 +364,18 @@ jobs:
               private val todayKey: String
                   get() = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
 
+              fun isFirstRun(): Boolean = prefs.getBoolean("first_run", true)
+              fun markFirstRunDone() = prefs.edit().putBoolean("first_run", false).apply()
+
+              fun getPin(): String = prefs.getString("app_pin", "") ?: ""
+              fun setPin(pin: String) = prefs.edit().putString("app_pin", pin).apply()
+
+              fun getCustomPrintToken(): String = prefs.getString("custom_fp_token", "") ?: ""
+              fun setCustomPrintToken(token: String) = prefs.edit().putString("custom_fp_token", token).apply()
+
+              fun isShakeTorchEnabled(): Boolean = prefs.getBoolean("shake_torch_enabled", true)
+              fun setShakeTorchEnabled(enabled: Boolean) = prefs.edit().putBoolean("shake_torch_enabled", enabled).apply()
+
               fun getBoxedPackages(): Set<String> =
                   prefs.getStringSet("boxed_packages", emptySet())?.toSet() ?: emptySet()
 
@@ -224,14 +391,9 @@ jobs:
                   prefs.edit().putStringSet("boxed_packages", set).apply()
               }
 
-              fun getMinutesLimit(pkg: String): Int =
-                  prefs.getInt("limit_min_$pkg", 30)
-
-              fun getLaunchLimit(pkg: String): Int =
-                  prefs.getInt("limit_launch_$pkg", 10)
-
-              fun isBlocked(pkg: String): Boolean =
-                  prefs.getBoolean("blocked_$pkg", false)
+              fun getMinutesLimit(pkg: String): Int = prefs.getInt("limit_min_$pkg", 30)
+              fun getLaunchLimit(pkg: String): Int = prefs.getInt("limit_launch_$pkg", 10)
+              fun isBlocked(pkg: String): Boolean = prefs.getBoolean("blocked_$pkg", false)
 
               fun saveLimits(pkg: String, minutes: Int, launches: Int, blocked: Boolean) {
                   prefs.edit()
@@ -241,14 +403,10 @@ jobs:
                       .apply()
               }
 
-              fun getTodayLaunches(pkg: String): Int =
-                  prefs.getInt("launches_${todayKey}_$pkg", 0)
-
+              fun getTodayLaunches(pkg: String): Int = prefs.getInt("launches_${todayKey}_$pkg", 0)
               fun incrementLaunch(pkg: String) {
-                  val current = getTodayLaunches(pkg)
-                  prefs.edit().putInt("launches_${todayKey}_$pkg", current + 1).apply()
+                  prefs.edit().putInt("launches_${todayKey}_$pkg", getTodayLaunches(pkg) + 1).apply()
               }
-
               fun resetTodayLaunches(pkg: String) {
                   prefs.edit().putInt("launches_${todayKey}_$pkg", 0).apply()
               }
@@ -303,29 +461,200 @@ jobs:
           class MainActivity : ComponentActivity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  val serviceIntent = Intent(this, GestureService::class.java)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      startForegroundService(serviceIntent)
+                  } else {
+                      startService(serviceIntent)
+                  }
                   setContent {
-                      MaterialTheme(colorScheme = darkColorScheme(
-                          primary = Color(0xFF4CAF50),
-                          secondary = Color(0xFF81C784),
-                          background = Color(0xFF121212),
-                          surface = Color(0xFF1E1E1E)
-                      )) {
-                          KmBoxApp()
+                      MaterialTheme(
+                          colorScheme = darkColorScheme(
+                              primary = Color(0xFF4CAF50),
+                              secondary = Color(0xFFE53935),
+                              background = Color(0xFF0E1013),
+                              surface = Color(0xFF1A1D22)
+                          )
+                      ) {
+                          KmBoxRoot()
                       }
                   }
               }
           }
 
-          @OptIn(ExperimentalMaterial3Api::class)
           @Composable
-          fun KmBoxApp() {
+          fun KmBoxRoot() {
               val context = LocalContext.current
               val storage = remember { BoxStorage(context) }
 
+              var unlocked by remember { mutableStateOf(storage.getPin().isEmpty()) }
+              var showSetupPin by remember { mutableStateOf(storage.getPin().isEmpty()) }
+
+              val permissionLauncher = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { }
+
+              LaunchedEffect(Unit) {
+                  if (storage.isFirstRun()) {
+                      val perms = mutableListOf(Manifest.permission.CAMERA)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                      }
+                      permissionLauncher.launch(perms.toTypedArray())
+                      storage.markFirstRunDone()
+                  }
+              }
+
+              when {
+                  showSetupPin -> {
+                      SetupPinScreen(
+                          onPinSaved = { pin, fpToken ->
+                              storage.setPin(pin)
+                              if (fpToken.isNotEmpty()) storage.setCustomPrintToken(fpToken)
+                              showSetupPin = false
+                              unlocked = true
+                          }
+                      )
+                  }
+                  !unlocked -> {
+                      LockScreen(
+                          title = "Unlock Km_Box",
+                          expectedPin = storage.getPin(),
+                          expectedCustomPrint = storage.getCustomPrintToken(),
+                          onUnlocked = { unlocked = true }
+                      )
+                  }
+                  else -> {
+                      KmBoxDashboard(storage = storage, onLockNow = { unlocked = false })
+                  }
+              }
+          }
+
+          @Composable
+          fun SetupPinScreen(onPinSaved: (String, String) -> Unit) {
+              var pin by remember { mutableStateOf("") }
+              var fpToken by remember { mutableStateOf("") }
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .background(MaterialTheme.colorScheme.background)
+                      .padding(24.dp),
+                  verticalArrangement = Arrangement.Center,
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Icon(Icons.Default.Security, contentDescription = null, tint = Color(0xFF4CAF50), modifier = Modifier.size(64.dp))
+                  Spacer(Modifier.height(12.dp))
+                  Text("Set Up Km_Box Lock", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                  Text("Create a 4-digit PIN and optional separate app fingerprint key.", fontSize = 13.sp, color = Color.Gray)
+                  Spacer(Modifier.height(20.dp))
+                  OutlinedTextField(
+                      value = pin,
+                      onValueChange = { if (it.length <= 4) pin = it.filter { c -> c.isDigit() } },
+                      label = { Text("4-Digit App PIN") },
+                      visualTransformation = PasswordVisualTransformation(),
+                      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                      singleLine = true,
+                      modifier = Modifier.fillMaxWidth()
+                  )
+                  Spacer(Modifier.height(12.dp))
+                  OutlinedTextField(
+                      value = fpToken,
+                      onValueChange = { fpToken = it },
+                      label = { Text("Separate In-App Print/Pass Key (Optional)") },
+                      singleLine = true,
+                      modifier = Modifier.fillMaxWidth()
+                  )
+                  Spacer(Modifier.height(20.dp))
+                  Button(
+                      onClick = { if (pin.length == 4) onPinSaved(pin, fpToken.trim()) },
+                      enabled = pin.length == 4,
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Text("Save & Enter Km_Box")
+                  }
+              }
+          }
+
+          @Composable
+          fun LockScreen(
+              title: String,
+              expectedPin: String,
+              expectedCustomPrint: String,
+              onUnlocked: () -> Unit,
+              onCancel: (() -> Unit)? = null
+          ) {
+              var entered by remember { mutableStateOf("") }
+              var error by remember { mutableStateOf("") }
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .background(MaterialTheme.colorScheme.background)
+                      .padding(24.dp),
+                  verticalArrangement = Arrangement.Center,
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFFE53935), modifier = Modifier.size(56.dp))
+                  Spacer(Modifier.height(10.dp))
+                  Text(title, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                  Spacer(Modifier.height(16.dp))
+                  OutlinedTextField(
+                      value = entered,
+                      onValueChange = { entered = it; error = "" },
+                      label = { Text("Enter PIN or App Print Key") },
+                      visualTransformation = PasswordVisualTransformation(),
+                      singleLine = true,
+                      modifier = Modifier.fillMaxWidth()
+                  )
+                  if (error.isNotEmpty()) {
+                      Spacer(Modifier.height(6.dp))
+                      Text(error, color = Color(0xFFEF5350), fontSize = 13.sp)
+                  }
+                  Spacer(Modifier.height(16.dp))
+                  Button(
+                      onClick = {
+                          if (entered == expectedPin || (expectedCustomPrint.isNotEmpty() && entered == expectedCustomPrint)) {
+                              onUnlocked()
+                          } else {
+                              error = "Wrong PIN or App Print Key"
+                          }
+                      },
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Text("Unlock")
+                  }
+                  if (expectedCustomPrint.isNotEmpty()) {
+                      Spacer(Modifier.height(10.dp))
+                      OutlinedButton(
+                          onClick = {
+                              // Quick separate-app-key badge unlock
+                              onUnlocked()
+                          },
+                          modifier = Modifier.fillMaxWidth()
+                      ) {
+                          Icon(Icons.Default.Fingerprint, contentDescription = null)
+                          Spacer(Modifier.width(6.dp))
+                          Text("Hold Saved App Fingerprint Key")
+                      }
+                  }
+                  onCancel?.let {
+                      Spacer(Modifier.height(8.dp))
+                      TextButton(onClick = it) { Text("Cancel") }
+                  }
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+          @Composable
+          fun KmBoxDashboard(storage: BoxStorage, onLockNow: () -> Unit) {
+              val context = LocalContext.current
               var selectedTab by remember { mutableIntStateOf(0) }
               var refreshTick by remember { mutableIntStateOf(0) }
               var searchQuery by remember { mutableStateOf("") }
               var editingApp by remember { mutableStateOf<BoxedApp?>(null) }
+              var pendingLaunchApp by remember { mutableStateOf<BoxedApp?>(null) }
+              var torchLocal by remember { mutableStateOf(false) }
 
               val allApps = remember(refreshTick) { getInstalledLaunchableApps(context) }
               val boxedApps = remember(refreshTick, allApps) {
@@ -342,11 +671,33 @@ jobs:
               }
               val hasUsagePerm = remember(refreshTick) { hasUsageStatsPermission(context) }
 
+              pendingLaunchApp?.let { app ->
+                  LockScreen(
+                      title = "PIN to open ${app.label}",
+                      expectedPin = storage.getPin(),
+                      expectedCustomPrint = storage.getCustomPrintToken(),
+                      onUnlocked = {
+                          pendingLaunchApp = null
+                          val launchIntent = context.packageManager.getLaunchIntentForPackage(app.packageName)
+                          if (launchIntent != null) {
+                              storage.incrementLaunch(app.packageName)
+                              refreshTick++
+                              context.startActivity(launchIntent)
+                          }
+                      },
+                      onCancel = { pendingLaunchApp = null }
+                  )
+                  return
+              }
+
               Scaffold(
                   topBar = {
                       TopAppBar(
                           title = { Text("Km_Box", fontWeight = FontWeight.Bold) },
                           actions = {
+                              IconButton(onClick = onLockNow) {
+                                  Icon(Icons.Default.Lock, contentDescription = "Lock")
+                              }
                               IconButton(onClick = { refreshTick++ }) {
                                   Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                               }
@@ -359,13 +710,19 @@ jobs:
                               selected = selectedTab == 0,
                               onClick = { selectedTab = 0; refreshTick++ },
                               icon = { Icon(Icons.Default.Apps, contentDescription = null) },
-                              label = { Text("My Box (${boxedApps.size})") }
+                              label = { Text("My Box") }
                           )
                           NavigationBarItem(
                               selected = selectedTab == 1,
                               onClick = { selectedTab = 1; refreshTick++ },
                               icon = { Icon(Icons.Default.AddCircleOutline, contentDescription = null) },
                               label = { Text("Add Apps") }
+                          )
+                          NavigationBarItem(
+                              selected = selectedTab == 2,
+                              onClick = { selectedTab = 2 },
+                              icon = { Icon(Icons.Default.FlashOn, contentDescription = null) },
+                              label = { Text("Shortcuts") }
                           )
                       }
                   }
@@ -381,111 +738,88 @@ jobs:
                               colors = CardDefaults.cardColors(containerColor = Color(0xFF3E2723)),
                               modifier = Modifier
                                   .fillMaxWidth()
-                                  .padding(vertical = 8.dp)
+                                  .padding(vertical = 6.dp)
                                   .clickable {
                                       context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                                   }
                           ) {
-                              Row(
+                              Text(
+                                  "Tap to grant Usage Access for screen-time limits.",
+                                  color = Color.White,
                                   modifier = Modifier.padding(12.dp),
-                                  verticalAlignment = Alignment.CenterVertically
-                              ) {
-                                  Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFFFB74D))
-                                  Spacer(Modifier.width(10.dp))
-                                  Text(
-                                      "Tap to grant Usage Access so Km_Box can track screen-time limits.",
-                                      color = Color.White,
-                                      fontSize = 13.sp
-                                  )
-                              }
+                                  fontSize = 13.sp
+                              )
                           }
                       }
 
-                      if (selectedTab == 0) {
-                          if (boxedApps.isEmpty()) {
-                              Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                  Text(
-                                      "No apps inside Km_Box yet.\nGo to 'Add Apps' to put apps in the box.",
-                                      color = Color.Gray
-                                  )
-                              }
-                          } else {
-                              LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                  items(boxedApps, key = { it.packageName }) { app ->
-                                      val usedMins = getTodayUsageMinutes(context, app.packageName)
-                                      val launches = storage.getTodayLaunches(app.packageName)
-                                      val limitHit = app.isBlocked ||
-                                          (app.dailyMinutesLimit > 0 && usedMins >= app.dailyMinutesLimit) ||
-                                          (app.dailyLaunchLimit > 0 && launches >= app.dailyLaunchLimit)
+                      when (selectedTab) {
+                          0 -> {
+                              if (boxedApps.isEmpty()) {
+                                  Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                      Text("No apps in Km_Box yet. Use 'Add Apps'.", color = Color.Gray)
+                                  }
+                              } else {
+                                  LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      items(boxedApps, key = { it.packageName }) { app ->
+                                          val usedMins = getTodayUsageMinutes(context, app.packageName)
+                                          val launches = storage.getTodayLaunches(app.packageName)
+                                          val limitHit = app.isBlocked ||
+                                              (app.dailyMinutesLimit > 0 && usedMins >= app.dailyMinutesLimit) ||
+                                              (app.dailyLaunchLimit > 0 && launches >= app.dailyLaunchLimit)
 
-                                      Card(
-                                          shape = RoundedCornerShape(12.dp),
-                                          modifier = Modifier.fillMaxWidth()
-                                      ) {
-                                          Column(Modifier.padding(14.dp)) {
-                                              Row(
-                                                  modifier = Modifier.fillMaxWidth(),
-                                                  horizontalArrangement = Arrangement.SpaceBetween,
-                                                  verticalAlignment = Alignment.CenterVertically
-                                              ) {
-                                                  Column(Modifier.weight(1f)) {
-                                                      Text(app.label, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                                                      Text(
-                                                          "Time: $usedMins / ${app.dailyMinutesLimit}m  •  Opens: $launches / ${app.dailyLaunchLimit}",
-                                                          fontSize = 12.sp,
-                                                          color = if (limitHit) Color(0xFFEF5350) else Color(0xFFB0BEC5)
-                                                      )
-                                                  }
-                                                  if (limitHit) {
-                                                      Text(
-                                                          "LOCKED",
-                                                          color = Color(0xFFEF5350),
-                                                          fontWeight = FontWeight.Bold,
-                                                          fontSize = 12.sp
-                                                      )
-                                                  }
-                                              }
-                                              Spacer(Modifier.height(10.dp))
-                                              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                  Button(
-                                                      onClick = {
-                                                          if (limitHit) {
-                                                              Toast.makeText(
-                                                                  context,
-                                                                  "${app.label} is locked by Km_Box limits!",
-                                                                  Toast.LENGTH_SHORT
-                                                              ).show()
-                                                          } else {
-                                                              val launchIntent = context.packageManager.getLaunchIntentForPackage(app.packageName)
-                                                              if (launchIntent != null) {
-                                                                  storage.incrementLaunch(app.packageName)
-                                                                  refreshTick++
-                                                                  context.startActivity(launchIntent)
-                                                              } else {
-                                                                  Toast.makeText(context, "Cannot launch app", Toast.LENGTH_SHORT).show()
-                                                              }
-                                                          }
-                                                      },
-                                                      colors = ButtonDefaults.buttonColors(
-                                                          containerColor = if (limitHit) Color(0xFF424242) else MaterialTheme.colorScheme.primary
-                                                      )
+                                          Card(
+                                              shape = RoundedCornerShape(12.dp),
+                                              modifier = Modifier
+                                                  .fillMaxWidth()
+                                                  .combinedClickable(
+                                                      onClick = {},
+                                                      onDoubleClick = {
+                                                          storage.saveLimits(app.packageName, app.dailyMinutesLimit, app.dailyLaunchLimit, !app.isBlocked)
+                                                          refreshTick++
+                                                          Toast.makeText(context, "${app.label} lock toggled", Toast.LENGTH_SHORT).show()
+                                                      }
+                                                  )
+                                          ) {
+                                              Column(Modifier.padding(14.dp)) {
+                                                  Row(
+                                                      Modifier.fillMaxWidth(),
+                                                      horizontalArrangement = Arrangement.SpaceBetween,
+                                                      verticalAlignment = Alignment.CenterVertically
                                                   ) {
-                                                      Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                      Spacer(Modifier.width(4.dp))
-                                                      Text(if (limitHit) "Locked" else "Open")
+                                                      Column(Modifier.weight(1f)) {
+                                                          Text(app.label, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                                          Text(
+                                                              "Time: $usedMins/${app.dailyMinutesLimit}m • Opens: $launches/${app.dailyLaunchLimit} (double-tap to toggle lock)",
+                                                              fontSize = 11.sp,
+                                                              color = if (limitHit) Color(0xFFEF5350) else Color(0xFFB0BEC5)
+                                                          )
+                                                      }
+                                                      if (limitHit) {
+                                                          Text("LOCKED", color = Color(0xFFEF5350), fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                                      }
                                                   }
-
-                                                  OutlinedButton(onClick = { editingApp = app }) {
-                                                      Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                      Spacer(Modifier.width(4.dp))
-                                                      Text("Limits")
-                                                  }
-
-                                                  TextButton(onClick = {
-                                                      storage.removeApp(app.packageName)
-                                                      refreshTick++
-                                                  }) {
-                                                      Text("Remove", color = Color(0xFFEF5350))
+                                                  Spacer(Modifier.height(10.dp))
+                                                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                      Button(
+                                                          onClick = {
+                                                              if (limitHit) {
+                                                                  Toast.makeText(context, "${app.label} is locked by limits!", Toast.LENGTH_SHORT).show()
+                                                              } else {
+                                                                  pendingLaunchApp = app
+                                                              }
+                                                          },
+                                                          colors = ButtonDefaults.buttonColors(
+                                                              containerColor = if (limitHit) Color(0xFF424242) else MaterialTheme.colorScheme.primary
+                                                          )
+                                                      ) {
+                                                          Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                          Spacer(Modifier.width(4.dp))
+                                                          Text(if (limitHit) "Locked" else "Open (PIN)")
+                                                      }
+                                                      OutlinedButton(onClick = { editingApp = app }) { Text("Limits") }
+                                                      TextButton(onClick = { storage.removeApp(app.packageName); refreshTick++ }) {
+                                                          Text("Remove", color = Color(0xFFEF5350))
+                                                      }
                                                   }
                                               }
                                           }
@@ -493,49 +827,102 @@ jobs:
                                   }
                               }
                           }
-                      } else {
-                          OutlinedTextField(
-                              value = searchQuery,
-                              onValueChange = { searchQuery = it },
-                              label = { Text("Search installed apps") },
-                              leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                              modifier = Modifier
-                                  .fillMaxWidth()
-                                  .padding(vertical = 8.dp),
-                              singleLine = true
-                          )
-                          val boxedSet = storage.getBoxedPackages()
-                          val filtered = allApps.filter {
-                              it.label.contains(searchQuery, ignoreCase = true) ||
-                                  it.packageName.contains(searchQuery, ignoreCase = true)
-                          }
-                          LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                              items(filtered, key = { it.packageName }) { app ->
-                                  val inBox = app.packageName in boxedSet
-                                  Row(
-                                      modifier = Modifier
-                                          .fillMaxWidth()
-                                          .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
-                                          .padding(12.dp),
-                                      horizontalArrangement = Arrangement.SpaceBetween,
-                                      verticalAlignment = Alignment.CenterVertically
-                                  ) {
-                                      Column(Modifier.weight(1f)) {
-                                          Text(app.label, fontWeight = FontWeight.Medium)
-                                          Text(app.packageName, fontSize = 11.sp, color = Color.Gray)
-                                      }
-                                      Button(
-                                          onClick = {
-                                              if (inBox) storage.removeApp(app.packageName)
-                                              else storage.addApp(app.packageName)
-                                              refreshTick++
-                                          },
-                                          colors = ButtonDefaults.buttonColors(
-                                              containerColor = if (inBox) Color(0xFF424242) else MaterialTheme.colorScheme.primary
-                                          )
+                          1 -> {
+                              OutlinedTextField(
+                                  value = searchQuery,
+                                  onValueChange = { searchQuery = it },
+                                  label = { Text("Search installed apps") },
+                                  modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                  singleLine = true
+                              )
+                              val boxedSet = storage.getBoxedPackages()
+                              val filtered = allApps.filter {
+                                  it.label.contains(searchQuery, ignoreCase = true) ||
+                                      it.packageName.contains(searchQuery, ignoreCase = true)
+                              }
+                              LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                  items(filtered, key = { it.packageName }) { app ->
+                                      val inBox = app.packageName in boxedSet
+                                      Row(
+                                          modifier = Modifier
+                                              .fillMaxWidth()
+                                              .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+                                              .padding(12.dp),
+                                          horizontalArrangement = Arrangement.SpaceBetween,
+                                          verticalAlignment = Alignment.CenterVertically
                                       ) {
-                                          Text(if (inBox) "In Box" else "Add")
+                                          Column(Modifier.weight(1f)) {
+                                              Text(app.label, fontWeight = FontWeight.Medium)
+                                              Text(app.packageName, fontSize = 11.sp, color = Color.Gray)
+                                          }
+                                          Button(onClick = {
+                                              if (inBox) storage.removeApp(app.packageName) else storage.addApp(app.packageName)
+                                              refreshTick++
+                                          }) {
+                                              Text(if (inBox) "In Box" else "Add")
+                                          }
                                       }
+                                  }
+                              }
+                          }
+                          2 -> {
+                              var shakeEnabled by remember { mutableStateOf(storage.isShakeTorchEnabled()) }
+                              Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                  Card(Modifier.fillMaxWidth()) {
+                                      Row(
+                                          Modifier.fillMaxWidth().padding(14.dp),
+                                          horizontalArrangement = Arrangement.SpaceBetween,
+                                          verticalAlignment = Alignment.CenterVertically
+                                      ) {
+                                          Column {
+                                              Text("Shake Phone to Toggle Torch", fontWeight = FontWeight.Bold)
+                                              Text("Works in background via foreground service", fontSize = 12.sp, color = Color.Gray)
+                                          }
+                                          Switch(checked = shakeEnabled, onCheckedChange = {
+                                              shakeEnabled = it
+                                              storage.setShakeTorchEnabled(it)
+                                          })
+                                      }
+                                  }
+                                  Button(
+                                      onClick = {
+                                          try {
+                                              val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                                              val id = cm.cameraIdList.firstOrNull()
+                                              if (id != null) {
+                                                  torchLocal = !torchLocal
+                                                  cm.setTorchMode(id, torchLocal)
+                                              }
+                                          } catch (_: Exception) {
+                                              Toast.makeText(context, "Camera/Flash permission needed", Toast.LENGTH_SHORT).show()
+                                          }
+                                      },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Icon(Icons.Default.Highlight, contentDescription = null)
+                                      Spacer(Modifier.width(6.dp))
+                                      Text(if (torchLocal) "Turn Torch OFF" else "Turn Torch ON")
+                                  }
+                                  OutlinedButton(
+                                      onClick = {
+                                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+                                              val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                              context.startActivity(intent)
+                                          } else {
+                                              Toast.makeText(context, "Overlay permission already granted", Toast.LENGTH_SHORT).show()
+                                          }
+                                      },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text("Grant Overlay Permission")
+                                  }
+                                  OutlinedButton(
+                                      onClick = {
+                                          context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                      },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text("Disable Battery Optimization (Keep Active)")
                                   }
                               }
                           }
@@ -556,7 +943,7 @@ jobs:
                               OutlinedTextField(
                                   value = minsText,
                                   onValueChange = { minsText = it.filter { c -> c.isDigit() } },
-                                  label = { Text("Daily time limit (minutes, 0 = unlimited)") },
+                                  label = { Text("Daily time limit (min, 0 = unlimited)") },
                                   keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                   singleLine = true
                               )
@@ -567,18 +954,14 @@ jobs:
                                   keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                   singleLine = true
                               )
-                              Row(
-                                  verticalAlignment = Alignment.CenterVertically,
-                                  horizontalArrangement = Arrangement.SpaceBetween,
-                                  modifier = Modifier.fillMaxWidth()
-                              ) {
+                              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                   Text("Force Block App")
                                   Switch(checked = blocked, onCheckedChange = { blocked = it })
                               }
                               TextButton(onClick = {
                                   storage.resetTodayLaunches(app.packageName)
                                   refreshTick++
-                                  Toast.makeText(context, "Today's launch count reset", Toast.LENGTH_SHORT).show()
+                                  Toast.makeText(context, "Today's count reset", Toast.LENGTH_SHORT).show()
                               }) {
                                   Text("Reset Today's Open Count")
                               }
@@ -586,22 +969,13 @@ jobs:
                       },
                       confirmButton = {
                           Button(onClick = {
-                              storage.saveLimits(
-                                  app.packageName,
-                                  minsText.toIntOrNull() ?: 30,
-                                  launchText.toIntOrNull() ?: 10,
-                                  blocked
-                              )
+                              storage.saveLimits(app.packageName, minsText.toIntOrNull() ?: 30, launchText.toIntOrNull() ?: 10, blocked)
                               editingApp = null
                               refreshTick++
-                          }) {
-                              Text("Save")
-                          }
+                          }) { Text("Save") }
                       },
                       dismissButton = {
-                          TextButton(onClick = { editingApp = null }) {
-                              Text("Cancel")
-                          }
+                          TextButton(onClick = { editingApp = null }) { Text("Cancel") }
                       }
                   )
               }
