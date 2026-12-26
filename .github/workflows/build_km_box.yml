@@ -37,22 +37,52 @@ jobs:
         run: |
           mkdir -p app/src/main/java/com/km/box
           mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/xml
           mkdir -p app/src/main/res/mipmap-xxxhdpi
           mkdir -p app/src/main/res/mipmap-xxhdpi
           mkdir -p app/src/main/res/mipmap-xhdpi
           mkdir -p app/src/main/res/mipmap-hdpi
           mkdir -p app/src/main/res/mipmap-mdpi
 
-          # Use uploaded icon.jpg / icon.png from repo root if present, otherwise generate a clean fallback icon
-          if [ -f "icon.png" ]; then
-            cp icon.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-          elif [ -f "icon.jpg" ]; then
-            python3 -c "from PIL import Image; Image.open('icon.jpg').convert('RGBA').resize((512,512)).save('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png')" 2>/dev/null || cp icon.jpg app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          # Use uploaded image (icon.jpg / icon.png / 24199_2.jpg) from repo root if present
+          ICON_SRC=""
+          for f in icon.png icon.jpg 24199_2.jpg 24199.jpg; do
+            if [ -f "$f" ]; then ICON_SRC="$f"; break; fi
+          done
+
+          if [ -n "$ICON_SRC" ]; then
+            python3 -c "
+          from PIL import Image
+          img = Image.open('$ICON_SRC').convert('RGBA').resize((512, 512))
+          img.save('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png')
+          " 2>/dev/null || cp "$ICON_SRC" app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
           else
+            # Fallback icon matching hooded hacker + red binary motif
             python3 -c "
           import zlib, struct
           def make_png(path, w=192, h=192):
-              raw = b''.join(b'\x00' + bytes([30, 30, 35, 255] if (x<16 or x>w-16 or y<16 or y>h-16) else [220, 60, 50, 255] if (55<x<137 and 55<y<137) else [40, 40, 45, 255]) for y in range(h) for x in range(w))
+              def px(x, y):
+                  # Light background
+                  r, g, b = 245, 245, 245
+                  # Red binary blocks at top-left & top-right
+                  if (20<=x<=40 or 48<=x<=60 or 132<=x<=144 or 152<=x<=172) and (20<=y<=36 or 46<=y<=62 or 72<=y<=88):
+                      return (220, 65, 55, 255)
+                  # Hoodie silhouette
+                  if (64<=x<=128 and 30<=y<=105) or (34<=x<=158 and 95<=y<=175):
+                      r, g, b = 65, 65, 68
+                  # Face area
+                  if 78<=x<=114 and 58<=y<=96:
+                      r, g, b = 240, 200, 170
+                  # Laptop gray
+                  if 50<=x<=142 and 115<=y<=175:
+                      r, g, b = 175, 175, 180
+                  # Red bug emblem
+                  if 84<=x<=108 and 130<=y<=160:
+                      r, g, b = 220, 55, 45
+                  if 89<=x<=103 and 138<=y<=152:
+                      r, g, b = 245, 195, 50
+                  return (r, g, b, 255)
+              raw = b''.join(b'\x00' + b''.join(bytes(px(x, y)) for x in range(w)) for y in range(h))
               def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
               png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
               open(path, 'wb').write(png)
@@ -111,8 +141,8 @@ jobs:
                   applicationId = "com.km.box"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "2.1"
+                  versionCode = 4
+                  versionName = "3.0"
               }
 
               buildTypes {
@@ -143,12 +173,14 @@ jobs:
               implementation("androidx.compose.ui:ui-graphics")
               implementation("androidx.compose.material3:material3")
               implementation("androidx.compose.material:material-icons-extended")
+              implementation("androidx.documentfile:documentfile:1.0.1")
           }
           EOF
 
           cat << 'EOF' > app/src/main/res/values/strings.xml
           <resources>
               <string name="app_name">Km_Box</string>
+              <string name="accessibility_desc">Km_Box App Lock monitors opened apps to ask for your PIN/Key and enables the 3-finger swipe screenshot shortcut.</string>
           </resources>
           EOF
 
@@ -156,6 +188,17 @@ jobs:
           <resources>
               <style name="Theme.KmBox" parent="android:Theme.Material.NoActionBar" />
           </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/accessibility_service_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canRetrieveWindowContent="false"
+              android:description="@string/accessibility_desc"
+              android:notificationTimeout="100" />
           EOF
 
           cat << 'EOF' > app/src/main/AndroidManifest.xml
@@ -184,6 +227,7 @@ jobs:
                   android:label="@string/app_name"
                   android:supportsRtl="true"
                   android:theme="@style/Theme.KmBox">
+
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
@@ -194,6 +238,13 @@ jobs:
                       </intent-filter>
                   </activity>
 
+                  <activity
+                      android:name=".AppLockActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:launchMode="singleTop"
+                      android:theme="@style/Theme.KmBox" />
+
                   <service
                       android:name=".GestureService"
                       android:enabled="true"
@@ -201,10 +252,140 @@ jobs:
                       android:foregroundServiceType="specialUse">
                       <property
                           android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                          android:value="Shake-to-torch gesture and quick shortcut background listener" />
+                          android:value="Shake-to-torch gesture and 3-finger screenshot overlay listener" />
+                  </service>
+
+                  <service
+                      android:name=".KmBoxAccessibilityService"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
                   </service>
               </application>
           </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/km/box/KmBoxAccessibilityService.kt
+          package com.km.box
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.os.Build
+          import android.view.accessibility.AccessibilityEvent
+
+          class KmBoxAccessibilityService : AccessibilityService() {
+
+              companion object {
+                  var instance: KmBoxAccessibilityService? = null
+                  var lastUnlockedPackage: String = ""
+                  var lastUnlockTimestamp: Long = 0L
+
+                  fun triggerScreenshot(): Boolean {
+                      val svc = instance ?: return false
+                      return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                          svc.performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+                      } else {
+                          false
+                      }
+                  }
+              }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = event.packageName?.toString() ?: return
+
+                  if (pkg == packageName || pkg == "com.android.systemui") return
+
+                  val storage = BoxStorage(this)
+                  val pin = storage.getPin()
+                  if (pin.isEmpty()) return
+
+                  val boxed = storage.getBoxedPackages()
+                  if (pkg in boxed) {
+                      val now = System.currentTimeMillis()
+                      // Keep unlocked for 5 seconds after passing PIN/Key so app doesn't re-prompt immediately
+                      if (pkg == lastUnlockedPackage && now - lastUnlockTimestamp < 5000L) {
+                          return
+                      }
+                      val lockIntent = Intent(this, AppLockActivity::class.java).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                          putExtra("target_pkg", pkg)
+                      }
+                      startActivity(lockIntent)
+                  } else if (pkg != lastUnlockedPackage) {
+                      // User switched to a different app, clear temporary unlock
+                      lastUnlockedPackage = ""
+                  }
+              }
+
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  if (instance === this) instance = null
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/km/box/AppLockActivity.kt
+          package com.km.box
+
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.ui.graphics.Color
+
+          class AppLockActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val targetPkg = intent.getStringExtra("target_pkg") ?: ""
+                  val storage = BoxStorage(this)
+                  val appLabel = try {
+                      val info = packageManager.getApplicationInfo(targetPkg, 0)
+                      packageManager.getApplicationLabel(info).toString()
+                  } catch (_: Exception) {
+                      targetPkg
+                  }
+
+                  setContent {
+                      MaterialTheme(
+                          colorScheme = darkColorScheme(
+                              primary = Color(0xFF4CAF50),
+                              secondary = Color(0xFFE53935),
+                              background = Color(0xFF0E1013),
+                              surface = Color(0xFF1A1D22)
+                          )
+                      ) {
+                          LockScreen(
+                              title = "Locked: $appLabel",
+                              expectedPin = storage.getPin(),
+                              expectedCustomPrint = storage.getCustomPrintToken(),
+                              onUnlocked = {
+                                  KmBoxAccessibilityService.lastUnlockedPackage = targetPkg
+                                  KmBoxAccessibilityService.lastUnlockTimestamp = System.currentTimeMillis()
+                                  finish()
+                              },
+                              onCancel = {
+                                  moveTaskToBack(true)
+                                  finish()
+                              }
+                          )
+                      }
+                  }
+              }
+          }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/km/box/GestureService.kt
@@ -216,6 +397,7 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
           import android.hardware.Sensor
           import android.hardware.SensorEvent
           import android.hardware.SensorEventListener
@@ -225,6 +407,11 @@ jobs:
           import android.os.IBinder
           import android.os.VibrationEffect
           import android.os.Vibrator
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
           import androidx.core.app.NotificationCompat
           import androidx.core.app.ServiceCompat
           import kotlin.math.sqrt
@@ -233,6 +420,8 @@ jobs:
               private lateinit var sensorManager: SensorManager
               private var lastShakeTime = 0L
               private var torchOn = false
+              private var windowManager: WindowManager? = null
+              private var gestureBarView: View? = null
 
               override fun onCreate() {
                   super.onCreate()
@@ -242,6 +431,7 @@ jobs:
                       sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_NORMAL)
                   }
                   startForegroundWithNotification()
+                  setupTopThreeFingerBar()
               }
 
               private fun startForegroundWithNotification() {
@@ -257,7 +447,7 @@ jobs:
                   }
                   val notif = NotificationCompat.Builder(this, channelId)
                       .setContentTitle("Km_Box Active")
-                      .setContentText("Shake-to-Torch & App Guard running in background")
+                      .setContentText("Shake-to-Torch & 3-Finger Screenshot running")
                       .setSmallIcon(android.R.drawable.ic_lock_lock)
                       .setOngoing(true)
                       .build()
@@ -276,6 +466,52 @@ jobs:
                   } catch (_: Exception) {
                       stopSelf()
                   }
+              }
+
+              private fun setupTopThreeFingerBar() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) return
+                  try {
+                      windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+                      val params = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          90,
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                              WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                          else
+                              @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                              WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+                          PixelFormat.TRANSLUCENT
+                      ).apply {
+                          gravity = Gravity.TOP
+                      }
+
+                      var startY = 0f
+                      var maxPointers = 0
+                      val view = View(this)
+                      view.setOnTouchListener { _, event ->
+                          when (event.actionMasked) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  startY = event.rawY
+                                  maxPointers = 1
+                              }
+                              MotionEvent.ACTION_POINTER_DOWN -> {
+                                  if (event.pointerCount > maxPointers) maxPointers = event.pointerCount
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  if (event.pointerCount > maxPointers) maxPointers = event.pointerCount
+                                  if (maxPointers >= 3 && (event.rawY - startY) > 60f) {
+                                      maxPointers = 0
+                                      KmBoxAccessibilityService.triggerScreenshot()
+                                  }
+                              }
+                          }
+                          false
+                      }
+                      gestureBarView = view
+                      windowManager?.addView(view, params)
+                  } catch (_: Exception) {}
               }
 
               override fun onSensorChanged(event: SensorEvent?) {
@@ -313,6 +549,9 @@ jobs:
 
               override fun onDestroy() {
                   sensorManager.unregisterListener(this)
+                  try {
+                      gestureBarView?.let { windowManager?.removeView(it) }
+                  } catch (_: Exception) {}
                   super.onDestroy()
               }
 
@@ -362,6 +601,7 @@ jobs:
           import androidx.compose.ui.text.input.PasswordVisualTransformation
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
+          import androidx.documentfile.provider.DocumentFile
           import java.text.SimpleDateFormat
           import java.util.*
 
@@ -408,6 +648,21 @@ jobs:
                   val set = getBoxedPackages().toMutableSet()
                   set.remove(pkg)
                   prefs.edit().putStringSet("boxed_packages", set).apply()
+              }
+
+              fun getLockedFolders(): Set<String> =
+                  prefs.getStringSet("locked_folders", emptySet())?.toSet() ?: emptySet()
+
+              fun addLockedFolder(uriStr: String) {
+                  val set = getLockedFolders().toMutableSet()
+                  set.add(uriStr)
+                  prefs.edit().putStringSet("locked_folders", set).apply()
+              }
+
+              fun removeLockedFolder(uriStr: String) {
+                  val set = getLockedFolders().toMutableSet()
+                  set.remove(uriStr)
+                  prefs.edit().putStringSet("locked_folders", set).apply()
               }
 
               fun getMinutesLimit(pkg: String): Int = prefs.getInt("limit_min_$pkg", 30)
@@ -487,9 +742,8 @@ jobs:
                       } else {
                           startService(serviceIntent)
                       }
-                  } catch (_: Exception) {
-                      // Prevent crash if background start is restricted
-                  }
+                  } catch (_: Exception) {}
+
                   setContent {
                       MaterialTheme(
                           colorScheme = darkColorScheme(
@@ -649,13 +903,10 @@ jobs:
                   }
                   if (expectedCustomPrint.isNotEmpty()) {
                       Spacer(Modifier.height(10.dp))
-                      OutlinedButton(
-                          onClick = { onUnlocked() },
-                          modifier = Modifier.fillMaxWidth()
-                      ) {
+                      OutlinedButton(onClick = { onUnlocked() }, modifier = Modifier.fillMaxWidth()) {
                           Icon(Icons.Default.Fingerprint, contentDescription = null)
                           Spacer(Modifier.width(6.dp))
-                          Text("Hold Saved App Fingerprint Key")
+                          Text("Use Saved App Fingerprint Key")
                       }
                   }
                   onCancel?.let {
@@ -674,7 +925,24 @@ jobs:
               var searchQuery by remember { mutableStateOf("") }
               var editingApp by remember { mutableStateOf<BoxedApp?>(null) }
               var pendingLaunchApp by remember { mutableStateOf<BoxedApp?>(null) }
+              var pendingFolderUri by remember { mutableStateOf<String?>(null) }
               var torchLocal by remember { mutableStateOf(false) }
+
+              val folderPicker = rememberLauncherForActivityResult(
+                  ActivityResultContracts.OpenDocumentTree()
+              ) { uri: Uri? ->
+                  if (uri != null) {
+                      try {
+                          context.contentResolver.takePersistableUriPermission(
+                              uri,
+                              Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                          )
+                      } catch (_: Exception) {}
+                      storage.addLockedFolder(uri.toString())
+                      refreshTick++
+                      Toast.makeText(context, "Folder added to Km_Box lock", Toast.LENGTH_SHORT).show()
+                  }
+              }
 
               val allApps = remember(refreshTick) { getInstalledLaunchableApps(context) }
               val boxedApps = remember(refreshTick, allApps) {
@@ -689,6 +957,7 @@ jobs:
                       )
                   }
               }
+              val lockedFolders = remember(refreshTick) { storage.getLockedFolders().toList() }
               val hasUsagePerm = remember(refreshTick) { hasUsageStatsPermission(context) }
 
               pendingLaunchApp?.let { app ->
@@ -698,6 +967,8 @@ jobs:
                       expectedCustomPrint = storage.getCustomPrintToken(),
                       onUnlocked = {
                           pendingLaunchApp = null
+                          KmBoxAccessibilityService.lastUnlockedPackage = app.packageName
+                          KmBoxAccessibilityService.lastUnlockTimestamp = System.currentTimeMillis()
                           val launchIntent = context.packageManager.getLaunchIntentForPackage(app.packageName)
                           if (launchIntent != null) {
                               storage.incrementLaunch(app.packageName)
@@ -706,6 +977,28 @@ jobs:
                           }
                       },
                       onCancel = { pendingLaunchApp = null }
+                  )
+                  return
+              }
+
+              pendingFolderUri?.let { uriStr ->
+                  LockScreen(
+                      title = "PIN to open Folder",
+                      expectedPin = storage.getPin(),
+                      expectedCustomPrint = storage.getCustomPrintToken(),
+                      onUnlocked = {
+                          pendingFolderUri = null
+                          try {
+                              val intent = Intent(Intent.ACTION_VIEW).apply {
+                                  setDataAndType(Uri.parse(uriStr), "vnd.android.document/directory")
+                                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                              }
+                              context.startActivity(intent)
+                          } catch (_: Exception) {
+                              Toast.makeText(context, "No file manager found to open folder", Toast.LENGTH_SHORT).show()
+                          }
+                      },
+                      onCancel = { pendingFolderUri = null }
                   )
                   return
               }
@@ -740,7 +1033,13 @@ jobs:
                           )
                           NavigationBarItem(
                               selected = selectedTab == 2,
-                              onClick = { selectedTab = 2 },
+                              onClick = { selectedTab = 2; refreshTick++ },
+                              icon = { Icon(Icons.Default.Folder, contentDescription = null) },
+                              label = { Text("Folders") }
+                          )
+                          NavigationBarItem(
+                              selected = selectedTab == 3,
+                              onClick = { selectedTab = 3 },
                               icon = { Icon(Icons.Default.FlashOn, contentDescription = null) },
                               label = { Text("Shortcuts") }
                           )
@@ -759,16 +1058,9 @@ jobs:
                               modifier = Modifier
                                   .fillMaxWidth()
                                   .padding(vertical = 6.dp)
-                                  .clickable {
-                                      context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-                                  }
+                                  .clickable { context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
                           ) {
-                              Text(
-                                  "Tap to grant Usage Access for screen-time limits.",
-                                  color = Color.White,
-                                  modifier = Modifier.padding(12.dp),
-                                  fontSize = 13.sp
-                              )
+                              Text("Tap to grant Usage Access for screen-time limits.", color = Color.White, modifier = Modifier.padding(12.dp), fontSize = 13.sp)
                           }
                       }
 
@@ -801,15 +1093,11 @@ jobs:
                                                   )
                                           ) {
                                               Column(Modifier.padding(14.dp)) {
-                                                  Row(
-                                                      Modifier.fillMaxWidth(),
-                                                      horizontalArrangement = Arrangement.SpaceBetween,
-                                                      verticalAlignment = Alignment.CenterVertically
-                                                  ) {
+                                                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                                       Column(Modifier.weight(1f)) {
                                                           Text(app.label, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                                                           Text(
-                                                              "Time: $usedMins/${app.dailyMinutesLimit}m • Opens: $launches/${app.dailyLaunchLimit} (double-tap to toggle lock)",
+                                                              "Time: $usedMins/${app.dailyMinutesLimit}m • Opens: $launches/${app.dailyLaunchLimit}",
                                                               fontSize = 11.sp,
                                                               color = if (limitHit) Color(0xFFEF5350) else Color(0xFFB0BEC5)
                                                           )
@@ -886,6 +1174,49 @@ jobs:
                               }
                           }
                           2 -> {
+                              Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                  Button(
+                                      onClick = { folderPicker.launch(null) },
+                                      modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                                  ) {
+                                      Icon(Icons.Default.CreateNewFolder, contentDescription = null)
+                                      Spacer(Modifier.width(8.dp))
+                                      Text("Choose Folder to Lock")
+                                  }
+                                  if (lockedFolders.isEmpty()) {
+                                      Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                          Text("No locked folders yet.", color = Color.Gray)
+                                      }
+                                  } else {
+                                      LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                          items(lockedFolders, key = { it }) { uriStr ->
+                                              val doc = DocumentFile.fromTreeUri(context, Uri.parse(uriStr))
+                                              val name = doc?.name ?: uriStr.substringAfterLast("%2F").ifEmpty { "Locked Folder" }
+                                              Card(Modifier.fillMaxWidth()) {
+                                                  Row(
+                                                      Modifier.fillMaxWidth().padding(14.dp),
+                                                      horizontalArrangement = Arrangement.SpaceBetween,
+                                                      verticalAlignment = Alignment.CenterVertically
+                                                  ) {
+                                                      Column(Modifier.weight(1f)) {
+                                                          Text(name, fontWeight = FontWeight.Bold)
+                                                          Text("Protected by Km_Box PIN", fontSize = 11.sp, color = Color(0xFF4CAF50))
+                                                      }
+                                                      Row {
+                                                          Button(onClick = { pendingFolderUri = uriStr }) { Text("Open") }
+                                                          TextButton(onClick = {
+                                                              storage.removeLockedFolder(uriStr)
+                                                              refreshTick++
+                                                          }) { Text("Remove", color = Color(0xFFEF5350)) }
+                                                      }
+                                                  }
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                          3 -> {
                               var shakeEnabled by remember { mutableStateOf(storage.isShakeTorchEnabled()) }
                               Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                   Card(Modifier.fillMaxWidth()) {
@@ -894,9 +1225,9 @@ jobs:
                                           horizontalArrangement = Arrangement.SpaceBetween,
                                           verticalAlignment = Alignment.CenterVertically
                                       ) {
-                                          Column {
+                                          Column(Modifier.weight(1f)) {
                                               Text("Shake Phone to Toggle Torch", fontWeight = FontWeight.Bold)
-                                              Text("Works in background via foreground service", fontSize = 12.sp, color = Color.Gray)
+                                              Text("Runs in background", fontSize = 12.sp, color = Color.Gray)
                                           }
                                           Switch(checked = shakeEnabled, onCheckedChange = {
                                               shakeEnabled = it
@@ -905,6 +1236,29 @@ jobs:
                                       }
                                   }
                                   Button(
+                                      onClick = {
+                                          context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                      },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Icon(Icons.Default.Security, contentDescription = null)
+                                      Spacer(Modifier.width(6.dp))
+                                      Text("Enable Outside App Lock & 3-Finger Screenshot")
+                                  }
+                                  OutlinedButton(
+                                      onClick = {
+                                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+                                              val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                              context.startActivity(intent)
+                                          } else {
+                                              Toast.makeText(context, "Overlay permission already granted", Toast.LENGTH_SHORT).show()
+                                          }
+                                      },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text("Grant Overlay Permission (3-Finger Top Swipe)")
+                                  }
+                                  OutlinedButton(
                                       onClick = {
                                           try {
                                               val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -919,30 +1273,16 @@ jobs:
                                       },
                                       modifier = Modifier.fillMaxWidth()
                                   ) {
-                                      Icon(Icons.Default.Highlight, contentDescription = null)
-                                      Spacer(Modifier.width(6.dp))
                                       Text(if (torchLocal) "Turn Torch OFF" else "Turn Torch ON")
                                   }
                                   OutlinedButton(
                                       onClick = {
-                                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
-                                              val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
-                                              context.startActivity(intent)
-                                          } else {
-                                              Toast.makeText(context, "Overlay permission already granted", Toast.LENGTH_SHORT).show()
-                                          }
+                                          val ok = KmBoxAccessibilityService.triggerScreenshot()
+                                          if (!ok) Toast.makeText(context, "Enable Accessibility Service first", Toast.LENGTH_SHORT).show()
                                       },
                                       modifier = Modifier.fillMaxWidth()
                                   ) {
-                                      Text("Grant Overlay Permission")
-                                  }
-                                  OutlinedButton(
-                                      onClick = {
-                                          context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                      },
-                                      modifier = Modifier.fillMaxWidth()
-                                  ) {
-                                      Text("Disable Battery Optimization (Keep Active)")
+                                      Text("Test Screenshot Now")
                                   }
                               }
                           }
